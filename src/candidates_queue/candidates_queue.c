@@ -62,7 +62,29 @@ size_t candidates_queue_count(CandidatesQueue *queue) {
     if (queue == NULL) {
         return 0;
     }
-    return queue->count;
+    size_t c;
+    pthread_mutex_lock(&queue->mutex);
+    c = queue->count;
+    pthread_mutex_unlock(&queue->mutex);
+    return c;
+}
+
+bool candidates_queue_is_closed(CandidatesQueue *queue) {
+    if (queue == NULL) return true;
+    bool closed;
+    pthread_mutex_lock(&queue->mutex);
+    closed = queue->closed;
+    pthread_mutex_unlock(&queue->mutex);
+    return closed;
+}
+
+bool candidates_queue_is_drained(CandidatesQueue *queue) {
+    if (queue == NULL) return true;
+    bool drained;
+    pthread_mutex_lock(&queue->mutex);
+    drained = (queue->closed && queue->count == 0);
+    pthread_mutex_unlock(&queue->mutex);
+    return drained;
 }
 
 void candidates_queue_close(CandidatesQueue *queue) {

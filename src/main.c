@@ -93,17 +93,16 @@ int main(int argc, char **argv) {
         }
     }
     if (opts.debug) {
-        logger_debug("Populating candidates queue with producer...");
+        logger_debug("Starting async producer (100000 backlog)...");
     }
-    int result = producer(opts, args.queue, threads_running);
-    if (result != 0) {
-        logger_error("Failed to populate candidates queue with producer!");
+    ProducerHandle prod;
+    if (producer_start(opts, args.queue, &threads_running, 100000, &prod) != 0) {
+        logger_error("Failed to start producer thread!");
         return 1;
     }
     if (opts.debug) {
-        sprintf(message, "  | %zu candidates loaded.", candidates_queue_count(args.queue));
+        sprintf(message, "  | initial queued: %zu", candidates_queue_count(args.queue));
         logger_debug(message);
-        logger_debug("Successfully populated candidates queue with producer!");
     }
     
     // Setup workers
@@ -132,8 +131,22 @@ int main(int argc, char **argv) {
     }
     printf("\n\n");
     
-    while (args.threads_running != 0) {
-        sleep(1);
+    // Stop condition: either a password was found (threads_running==0)
+    // or the queue is drained (producer closed and no items left).
+    for (;;) {
+        pthread_mutex_lock(args.mutex_threads_running);
+        short running = *args.threads_running;
+        pthread_mutex_unlock(args.mutex_threads_running);
+        if (!running) {
+            break;
+        }
+        if (candidates_queue_is_drained(args.queue)) {
+            pthread_mutex_lock(args.mutex_threads_running);
+            *args.threads_running = 0;
+            pthread_mutex_unlock(args.mutex_threads_running);
+            break;
+        }
+        usleep(250000);
     }
 
     // Stopping workers
@@ -145,6 +158,8 @@ int main(int argc, char **argv) {
         pthread_join(threads[thread_id], NULL);
     }
     printf("\n\n");
+    // Ensure producer has finished before destroying the queue
+    producer_join(&prod);
     candidates_queue_destroy(args.queue);
 
     logger_info("Stopped!");

@@ -44,6 +44,8 @@ int  candidates_queue_pop(CandidatesQueue *queue, char **out_password);
 int  candidates_queue_bulk_push(CandidatesQueue *queue, const char * const *passwords, size_t count);
 void candidates_queue_enable_fifo_guard(CandidatesQueue *queue, bool enable);
 size_t candidates_queue_count(CandidatesQueue *queue);
+bool candidates_queue_is_closed(CandidatesQueue *queue);
+bool candidates_queue_is_drained(CandidatesQueue *queue);
 
 #endif // candidates_queue_H
 
