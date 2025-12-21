@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <openssl/evp.h>
+#include <unistd.h>
 
 #include "candidates_queue/candidates_queue.h"
 #include "worker.h"
@@ -9,17 +10,17 @@
 
 void * worker_thread(void * vargp) {
     ThreadArgs *args = (ThreadArgs *)vargp;
-    CandidatesQueue *queue = args->queue;
     const char *target_md5_hex = args->target_md5_hex;
 
     // Wait for 1 second to ensure all workers are started
     sleep(1);
 
     char *candidate = NULL;
-    while (candidates_queue_pop(queue, &candidate) == 1 && candidate != NULL) {
+    while (candidates_queue_pop(args->queue, &candidate) == 1 && candidate != NULL) {
         pthread_mutex_lock(args->mutex_threads_running);
         if (*args->threads_running != 0) {
             pthread_mutex_unlock(args->mutex_threads_running);
+            // START CHANGE HERE ===================================================================
 
             unsigned char md5_digest[16];
 
@@ -44,12 +45,16 @@ void * worker_thread(void * vargp) {
                 logger_info(message);
                 free(candidate);
                 pthread_mutex_lock(args->mutex_threads_running);
-                args->threads_running = 0;
+                *args->threads_running = 0;
                 pthread_mutex_unlock(args->mutex_threads_running);
+                // Stop refilling and flush remaining queued candidates
+                candidates_queue_close(args->queue);
+                candidates_queue_flush(args->queue);
                 // Normally: signal to other threads to stop as match found, etc.
                 break;
             }
 
+            // END CHANGE HERE ===================================================================
             free(candidate);
         }
     }
