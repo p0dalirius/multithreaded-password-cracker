@@ -1,126 +1,92 @@
 #include <errno.h>
-#include <fcntl.h>
-#include <openssl/des.h>
-#include <openssl/evp.h>
-#include <pthread.h>
-#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <time.h>
-#include <unistd.h>
 
 #include "candidates_queue/candidates_queue.h"
 #include "logger/logger.h"
 #include "producer/producer.h"
-#include "utils/utils.h"
 
 typedef struct ProducerContext {
-  CmdOptions opts;
+  const char *wordlist_path;
   CandidatesQueue *queue;
-  short *threads_running;
-  size_t target_backlog;
-  FILE *fp;
+  ProducerHandle *handle;
 } ProducerContext;
 
-static void trim_line(char *line) {
-  size_t len = strlen(line);
-  while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
-    line[--len] = '\0';
+static void trim_line_ending(char *line, ssize_t *length) {
+  while (*length > 0 &&
+         (line[*length - 1] == '\n' || line[*length - 1] == '\r')) {
+    line[--(*length)] = '\0';
   }
 }
 
-static void *producer_thread(void *arg) {
-  ProducerContext *ctx = (ProducerContext *)arg;
-  const char *path = ctx->opts.wordlist_path;
-
-  ctx->fp = fopen(path, "r");
-  if (ctx->fp == NULL) {
-    char message[512];
-    snprintf(message, sizeof(message), "Failed to open wordlist: %s (errno=%d)",
-             path, errno);
-    logger_error(message);
-    candidates_queue_close(ctx->queue);
-    free(ctx);
+static void *producer_thread(void *argument) {
+  ProducerContext *context = argument;
+  FILE *wordlist = fopen(context->wordlist_path, "r");
+  if (wordlist == NULL) {
+    logger_date_printf("ERROR: Failed to open wordlist '%s': %s\n",
+                       context->wordlist_path, strerror(errno));
+    context->handle->error = 1;
+    candidates_queue_close(context->queue);
+    free(context);
     return NULL;
   }
 
-  char line[512];
-  for (;;) {
-    if (*(ctx->threads_running) == 0) {
+  char *line = NULL;
+  size_t capacity = 0;
+  ssize_t length;
+  while ((length = getline(&line, &capacity, wordlist)) >= 0) {
+    trim_line_ending(line, &length);
+    int push_result = candidates_queue_push(context->queue, line);
+    if (push_result < 0) {
+      logger_error("Failed to queue a wordlist candidate.");
+      context->handle->error = 1;
       break;
     }
-    size_t count = candidates_queue_count(ctx->queue);
-    if (count >= ctx->target_backlog) {
-      struct timespec ts = {.tv_sec = 0, .tv_nsec = 250000000};
-      nanosleep(&ts, NULL);
-      continue;
+    if (push_result == 0) {
+      break;
     }
-    while (*(ctx->threads_running) != 0 && count < ctx->target_backlog) {
-      if (fgets(line, sizeof(line), ctx->fp) == NULL) {
-        candidates_queue_close(ctx->queue);
-        fclose(ctx->fp);
-        ctx->fp = NULL;
-        free(ctx);
-        return NULL;
-      }
-      trim_line(line);
-      if (line[0] == '\0') {
-        continue;
-      }
-      int r = candidates_queue_push(ctx->queue, line);
-      if (r <= 0) {
-        if (ctx->fp) {
-          fclose(ctx->fp);
-          ctx->fp = NULL;
-        }
-        free(ctx);
-        return NULL;
-      }
-      count = candidates_queue_count(ctx->queue);
-    }
-    struct timespec ts = {.tv_sec = 0, .tv_nsec = 250000000};
-    nanosleep(&ts, NULL);
   }
 
-  if (ctx->fp) {
-    fclose(ctx->fp);
-    ctx->fp = NULL;
+  if (ferror(wordlist)) {
+    logger_date_printf("ERROR: Failed while reading wordlist '%s'.\n",
+                       context->wordlist_path);
+    context->handle->error = 1;
   }
-  candidates_queue_close(ctx->queue);
-  free(ctx);
+
+  free(line);
+  fclose(wordlist);
+  candidates_queue_close(context->queue);
+  free(context);
   return NULL;
 }
 
-int producer_start(CmdOptions opts, CandidatesQueue *queue,
-                   short *threads_running, size_t target_backlog,
+int producer_start(const char *wordlist_path, CandidatesQueue *queue,
                    ProducerHandle *out) {
-  if (queue == NULL || threads_running == NULL || out == NULL) {
+  if (wordlist_path == NULL || queue == NULL || out == NULL) {
     return -1;
   }
-  ProducerContext *ctx = (ProducerContext *)calloc(1, sizeof(ProducerContext));
-  if (ctx == NULL) {
-    return -1;
-  }
-  ctx->opts = opts;
-  ctx->queue = queue;
-  ctx->threads_running = threads_running;
-  ctx->target_backlog = target_backlog;
-  ctx->fp = NULL;
 
-  int rc = pthread_create(&out->thread, NULL, producer_thread, ctx);
-  if (rc != 0) {
-    free(ctx);
+  ProducerContext *context = calloc(1, sizeof(*context));
+  if (context == NULL) {
+    return -1;
+  }
+  context->wordlist_path = wordlist_path;
+  context->queue = queue;
+  context->handle = out;
+  out->error = 0;
+
+  int error = pthread_create(&out->thread, NULL, producer_thread, context);
+  if (error != 0) {
+    free(context);
     return -1;
   }
   return 0;
 }
 
 int producer_join(ProducerHandle *handle) {
-  if (handle == NULL)
+  if (handle == NULL) {
     return -1;
-  pthread_join(handle->thread, NULL);
-  return 0;
+  }
+  return pthread_join(handle->thread, NULL);
 }

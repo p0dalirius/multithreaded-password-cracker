@@ -1,13 +1,10 @@
-#include <fcntl.h>
-#include <openssl/des.h>
-#include <openssl/evp.h>
-#include <pthread.h>
 #include <signal.h>
+#include <openssl/evp.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/stat.h>
-#include <sys/types.h>
+#include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "candidates_queue/candidates_queue.h"
@@ -16,152 +13,184 @@
 #include "utils/utils.h"
 #include "worker/worker.h"
 
-#define _NUM_THREADS 8
+#define DEFAULT_QUEUE_CAPACITY 4096
 
-pthread_mutex_t mutex_report_value;
-pthread_t threads[_NUM_THREADS];
-short threads_running = 1;
+static volatile sig_atomic_t interrupted = 0;
 
-const char *banner = "Multithreaded MD5 Password Cracker";
+static void handle_interrupt(int signal_number) {
+  (void)signal_number;
+  interrupted = 1;
+}
 
-/*
-    Handler for SIGINT signal
-    @param _: _ parameter
-*/
-void handler_sigint(int signal) {
-  threads_running = 0;
-  char message[100];
-  sprintf(message, "\nReceived signal %d. Preparing for stop ...", signal);
-  logger_error(message);
-  exit(-1);
+static size_t available_cpus(void) {
+  long cpu_count = sysconf(_SC_NPROCESSORS_ONLN);
+  return cpu_count > 0 ? (size_t)cpu_count : 1;
+}
+
+static const EVP_MD *initialize_md5(void) {
+  const EVP_MD *algorithm = EVP_md5();
+  EVP_MD_CTX *context = EVP_MD_CTX_new();
+  if (algorithm == NULL || context == NULL ||
+      EVP_DigestInit_ex(context, algorithm, NULL) != 1) {
+    EVP_MD_CTX_free(context);
+    return NULL;
+  }
+  EVP_MD_CTX_free(context);
+  return algorithm;
+}
+
+static void stop_workers(WorkerState *state) {
+  pthread_mutex_lock(&state->mutex);
+  state->stop_requested = true;
+  pthread_mutex_unlock(&state->mutex);
+}
+
+static bool workers_stopped(WorkerState *state) {
+  pthread_mutex_lock(&state->mutex);
+  bool stopped = state->stop_requested;
+  pthread_mutex_unlock(&state->mutex);
+  return stopped;
 }
 
 int main(int argc, char **argv) {
-  printf("%s\n\n", banner);
+  printf("Multithreaded MD5 Password Cracker\n\n");
 
-  short thread_id = 0; // Thread counter in loops
-  char message[255];   // Message buffer
-  ThreadArgs args;
-  args.threads_running = &threads_running;
-  // Initialize a real mutex and point args to it
-  pthread_mutex_t mutex_threads_running;
-  args.mutex_threads_running = &mutex_threads_running;
-  pthread_mutex_init(args.mutex_threads_running, NULL);
+  CmdOptions options;
+  int parse_result = parse_args(argc, argv, &options);
+  if (parse_result != 0) {
+    return parse_result > 0 ? 0 : 1;
+  }
 
-  // Parse command line arguments
-  CmdOptions opts;
-  if (parseArgs(argc, argv, &opts) != 0) {
+  size_t worker_count = options.worker_count;
+  if (worker_count == 0) {
+    worker_count = available_cpus();
+  }
+
+  const EVP_MD *md5_algorithm = initialize_md5();
+  if (md5_algorithm == NULL) {
+    logger_error("OpenSSL MD5 support is unavailable.");
     return 1;
   }
-  args.target_md5_hex = opts.target;
 
-  // Connecting Signal INTERRUPT (Ctrl + C) to function handler_sigint
-  signal(SIGINT, handler_sigint);
-
-  // Starting
-  logger_info("Started!");
-  sprintf(message, "Workers : %d", _NUM_THREADS);
-  logger_info(message);
-
-  // Setup candidates queue
-  if (opts.debug) {
-    logger_debug("Initializing candidates queue ...");
+  struct sigaction action = {0};
+  action.sa_handler = handle_interrupt;
+  sigemptyset(&action.sa_mask);
+  if (sigaction(SIGINT, &action, NULL) != 0) {
+    logger_error("Failed to install the SIGINT handler.");
+    return 1;
   }
-  // Initialize a real queue and point args to it
+
+  WorkerState state = {
+      .stop_requested = false,
+      .password_found = false,
+      .worker_error = false,
+      .found_password = NULL,
+  };
+  if (pthread_mutex_init(&state.mutex, NULL) != 0) {
+    logger_error("Failed to initialize the worker state.");
+    return 1;
+  }
+
   CandidatesQueue queue;
-  args.queue = &queue;
-  if (candidates_queue_init(args.queue, 1024) != 0) {
-    fprintf(stderr, "[-] Failed to initialize password queue\n");
+  if (candidates_queue_init(&queue, DEFAULT_QUEUE_CAPACITY) != 0) {
+    logger_error("Failed to initialize the candidate queue.");
+    pthread_mutex_destroy(&state.mutex);
     return 1;
   }
-  if (opts.debug) {
-    logger_debug("Successfully initialized candidates queue!");
-  }
 
-  // Loading candidates from wordlist
-  sprintf(message, "Loading candidates from wordlist '%s' ...",
-          opts.wordlist_path);
-  logger_info(message);
-  if (opts.debug) {
-    struct stat st;
-    if (stat(opts.wordlist_path, &st) == 0) {
-      sprintf(message, "Wordlist file size: %lld bytes", (long long)st.st_size);
-      logger_debug(message);
-    } else {
-      logger_debug("Could not get wordlist file size.");
-    }
-  }
-  if (opts.debug) {
-    logger_debug("Starting async producer (100000 backlog)...");
-  }
-  ProducerHandle prod;
-  if (producer_start(opts, args.queue, &threads_running, 100000, &prod) != 0) {
-    logger_error("Failed to start producer thread!");
+  pthread_t *threads = calloc(worker_count, sizeof(*threads));
+  if (threads == NULL) {
+    logger_error("Failed to allocate the worker thread list.");
+    candidates_queue_destroy(&queue);
+    pthread_mutex_destroy(&state.mutex);
     return 1;
   }
-  if (opts.debug) {
-    sprintf(message, "  | initial queued: %zu",
-            candidates_queue_count(args.queue));
-    logger_debug(message);
+
+  ThreadArgs worker_args = {
+      .queue = &queue,
+      .target_md5 = options.target_md5,
+      .digest_algorithm = md5_algorithm,
+      .state = &state,
+  };
+  ProducerHandle producer = {0};
+
+  logger_info("Started.");
+  logger_date_printf("INFO: Workers: %zu\n", worker_count);
+  logger_date_printf("INFO: Reading candidates from '%s'.\n",
+                     options.wordlist_path);
+  if (options.debug) {
+    logger_date_printf("DEBUG: Candidate queue capacity: %d\n",
+                       DEFAULT_QUEUE_CAPACITY);
   }
 
-  // Setup workers
-  if (opts.debug) {
-    logger_debug("Setting up workers...");
+  if (producer_start(options.wordlist_path, &queue, &producer) != 0) {
+    logger_error("Failed to start the producer thread.");
+    free(threads);
+    candidates_queue_destroy(&queue);
+    pthread_mutex_destroy(&state.mutex);
+    return 1;
   }
 
-  args.threads_running = &threads_running;
-  if (opts.debug) {
-    logger_debug("Successfully set up workers!");
-  }
-
-  // Starting workers and saving them in threads[...] table
-  logger_info("Starting workers ...");
-  logger_date_printf("INFO:  |");
-  int created_threads = 0;
-  for (thread_id = 0; thread_id < _NUM_THREADS; thread_id++) {
-    printf("%d|", thread_id);
-    sleep(0.25);
-    pthread_mutex_lock(args.mutex_threads_running);
-    if (threads_running) {
-      pthread_create(&threads[thread_id], NULL, worker_thread, &args);
-      created_threads++;
-    }
-    pthread_mutex_unlock(args.mutex_threads_running);
-  }
-  printf("\n\n");
-
-  // Stop condition: either a password was found (threads_running==0)
-  // or the queue is drained (producer closed and no items left).
-  for (;;) {
-    pthread_mutex_lock(args.mutex_threads_running);
-    short running = *args.threads_running;
-    pthread_mutex_unlock(args.mutex_threads_running);
-    if (!running) {
+  size_t created_threads = 0;
+  for (; created_threads < worker_count; ++created_threads) {
+    int error = pthread_create(&threads[created_threads], NULL, worker_thread,
+                               &worker_args);
+    if (error != 0) {
+      logger_date_printf("ERROR: Failed to start worker %zu: %s\n",
+                         created_threads, strerror(error));
+      stop_workers(&state);
+      candidates_queue_close(&queue);
       break;
     }
-    if (candidates_queue_is_drained(args.queue)) {
-      pthread_mutex_lock(args.mutex_threads_running);
-      *args.threads_running = 0;
-      pthread_mutex_unlock(args.mutex_threads_running);
+  }
+
+  struct timespec poll_delay = {.tv_sec = 0, .tv_nsec = 50000000};
+  while (created_threads == worker_count && !workers_stopped(&state) &&
+         !candidates_queue_is_drained(&queue)) {
+    if (interrupted) {
+      stop_workers(&state);
+      candidates_queue_close(&queue);
       break;
     }
-    usleep(250000);
+    nanosleep(&poll_delay, NULL);
   }
 
-  // Stopping workers
-  printf("\n");
-  logger_info("Stopping workers ...");
-  logger_date_printf("INFO:  |");
-  for (thread_id = 0; thread_id < _NUM_THREADS; thread_id++) {
-    printf("%d|", thread_id);
-    pthread_join(threads[thread_id], NULL);
+  candidates_queue_close(&queue);
+  for (size_t i = 0; i < created_threads; ++i) {
+    int error = pthread_join(threads[i], NULL);
+    if (error != 0) {
+      logger_date_printf("ERROR: Failed to join worker %zu: %s\n", i,
+                         strerror(error));
+      state.worker_error = true;
+    }
   }
-  printf("\n\n");
-  // Ensure producer has finished before destroying the queue
-  producer_join(&prod);
-  candidates_queue_destroy(args.queue);
+  int producer_join_error = producer_join(&producer);
 
-  logger_info("Stopped!");
-  exit(0);
+  bool password_found = state.password_found;
+  bool worker_error = state.worker_error;
+  char *found_password = state.found_password;
+  int producer_error = producer.error;
+
+  free(threads);
+  candidates_queue_destroy(&queue);
+  pthread_mutex_destroy(&state.mutex);
+
+  int exit_status;
+  if (interrupted) {
+    logger_warn("Interrupted.");
+    exit_status = 130;
+  } else if (created_threads != worker_count || worker_error || producer_error ||
+             producer_join_error != 0) {
+    logger_error("Stopped because of a runtime error.");
+    exit_status = 1;
+  } else if (password_found) {
+    logger_date_printf("INFO: Found password: %s\n", found_password);
+    exit_status = 0;
+  } else {
+    logger_warn("Password not found in the wordlist.");
+    exit_status = 2;
+  }
+
+  free(found_password);
+  return exit_status;
 }

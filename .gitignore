@@ -1,5 +1,7 @@
 # Prerequisites
 *.d
+/build/
+/bin/multithreaded-password-cracker
 
 # Object files
 *.o

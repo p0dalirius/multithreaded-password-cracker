@@ -1,8 +1,8 @@
 #ifndef LOGGER_H
 #define LOGGER_H
 
-void logger_lock_acquire();
-void logger_lock_release();
+void logger_lock_acquire(void);
+void logger_lock_release(void);
 void logger_date_printf(const char *format, ...);
 void logger_date_printf_milliseconds(const char *format, ...);
 void logger_date_printf_microseconds(const char *format, ...);

@@ -2,14 +2,13 @@
 #define PRODUCER_H
 
 #include "../candidates_queue/candidates_queue.h"
-#include "../utils/utils.h"
 
 typedef struct ProducerHandle {
   pthread_t thread;
+  int error;
 } ProducerHandle;
 
-int producer_start(CmdOptions opts, CandidatesQueue *queue,
-                   short *threads_running, size_t target_backlog,
+int producer_start(const char *wordlist_path, CandidatesQueue *queue,
                    ProducerHandle *out);
 int producer_join(ProducerHandle *handle);
 

@@ -1,30 +1,27 @@
 #ifndef WORKER_H
 #define WORKER_H
 
+#include <stdbool.h>
 #include <openssl/evp.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 #include "../candidates_queue/candidates_queue.h"
+#include "../utils/utils.h"
 
-/*
-    Thread arguments
-    @param queue: candidates queue
-    @param target_md5_hex: target MD5 hex
-*/
+typedef struct WorkerState {
+  pthread_mutex_t mutex;
+  bool stop_requested;
+  bool password_found;
+  bool worker_error;
+  char *found_password;
+} WorkerState;
+
 typedef struct ThreadArgs {
   CandidatesQueue *queue;
-  const char *target_md5_hex;
-  short *threads_running;
-  pthread_mutex_t *mutex_threads_running;
+  const unsigned char *target_md5;
+  const EVP_MD *digest_algorithm;
+  WorkerState *state;
 } ThreadArgs;
 
-/*
-    Worker thread
-    @param vargp: thread arguments
-    @return: NULL
-*/
-void *worker_thread(void *vargp);
+void *worker_thread(void *argument);
 
-#endif // WORKER_H
+#endif

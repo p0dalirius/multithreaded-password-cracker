@@ -1,66 +1,79 @@
 #include <openssl/evp.h>
-#include <stdio.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "candidates_queue/candidates_queue.h"
-#include "logger/logger.h"
 #include "worker.h"
 
-void *worker_thread(void *vargp) {
-  ThreadArgs *args = (ThreadArgs *)vargp;
-  const char *target_md5_hex = args->target_md5_hex;
+static bool stop_requested(WorkerState *state) {
+  pthread_mutex_lock(&state->mutex);
+  bool stopped = state->stop_requested;
+  pthread_mutex_unlock(&state->mutex);
+  return stopped;
+}
 
-  // Wait for 1 second to ensure all workers are started
-  sleep(1);
+static void report_worker_error(ThreadArgs *args) {
+  pthread_mutex_lock(&args->state->mutex);
+  if (!args->state->stop_requested) {
+    args->state->worker_error = true;
+    args->state->stop_requested = true;
+  }
+  pthread_mutex_unlock(&args->state->mutex);
+  candidates_queue_close(args->queue);
+}
 
-  char *candidate = NULL;
-  while (candidates_queue_pop(args->queue, &candidate) == 1 &&
-         candidate != NULL) {
-    pthread_mutex_lock(args->mutex_threads_running);
-    if (*args->threads_running != 0) {
-      pthread_mutex_unlock(args->mutex_threads_running);
-      // START CHANGE HERE
-      // ===================================================================
-
-      unsigned char md5_digest[16];
-
-      // Compute MD5 hash
-      EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
-      EVP_DigestInit_ex(mdctx, EVP_md5(), NULL);
-      EVP_DigestUpdate(mdctx, candidate, strlen(candidate));
-      EVP_DigestFinal_ex(mdctx, md5_digest, NULL);
-      EVP_MD_CTX_free(mdctx);
-
-      // Convert digest to hex string
-      char md5_string[33];
-      for (int i = 0; i < 16; ++i) {
-        sprintf(&md5_string[i * 2], "%02x", md5_digest[i]);
-      }
-      md5_string[32] = '\0';
-
-      // Compare with target hash
-      if (strcmp(md5_string, target_md5_hex) == 0) {
-        char message[256];
-        sprintf(message, "Found password: %s", candidate);
-        logger_info(message);
-        free(candidate);
-        pthread_mutex_lock(args->mutex_threads_running);
-        *args->threads_running = 0;
-        pthread_mutex_unlock(args->mutex_threads_running);
-        // Stop refilling and flush remaining queued candidates
-        candidates_queue_close(args->queue);
-        candidates_queue_flush(args->queue);
-        // Normally: signal to other threads to stop as match found, etc.
-        break;
-      }
-
-      // END CHANGE HERE
-      // ===================================================================
-      free(candidate);
-    }
+void *worker_thread(void *argument) {
+  ThreadArgs *args = argument;
+  EVP_MD_CTX *digest_context = EVP_MD_CTX_new();
+  if (digest_context == NULL) {
+    report_worker_error(args);
+    return NULL;
   }
 
+  char *candidate = NULL;
+  int pop_result;
+  while ((pop_result = candidates_queue_pop(args->queue, &candidate)) == 1) {
+    if (stop_requested(args->state)) {
+      free(candidate);
+      break;
+    }
+
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int digest_length = 0;
+    if (EVP_DigestInit_ex(digest_context, args->digest_algorithm, NULL) != 1 ||
+        EVP_DigestUpdate(digest_context, candidate, strlen(candidate)) != 1 ||
+        EVP_DigestFinal_ex(digest_context, digest, &digest_length) != 1 ||
+        digest_length != MD5_DIGEST_SIZE) {
+      free(candidate);
+      report_worker_error(args);
+      break;
+    }
+
+    if (memcmp(digest, args->target_md5, MD5_DIGEST_SIZE) == 0) {
+      pthread_mutex_lock(&args->state->mutex);
+      bool recorded = !args->state->stop_requested;
+      if (recorded) {
+        args->state->found_password = candidate;
+        args->state->password_found = true;
+        args->state->stop_requested = true;
+      }
+      pthread_mutex_unlock(&args->state->mutex);
+      if (recorded) {
+        candidate = NULL;
+      }
+      free(candidate);
+      candidates_queue_close(args->queue);
+      break;
+    }
+
+    free(candidate);
+    candidate = NULL;
+  }
+
+  if (pop_result < 0) {
+    report_worker_error(args);
+  }
+  EVP_MD_CTX_free(digest_context);
   return NULL;
 }

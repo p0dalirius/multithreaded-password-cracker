@@ -206,12 +206,12 @@ void candidates_queue_enable_fifo_guard(CandidatesQueue *queue, bool enable) {
   if (queue == NULL)
     return;
   pthread_mutex_lock(&queue->mutex);
-  queue->fifo_guard_enabled = enable;
-  // Reset counters when enabling for a new run
-  if (enable) {
-    queue->next_seq_push = 0;
-    queue->next_seq_pop_expected = 0;
+  if (enable && !queue->fifo_guard_enabled) {
+    queue->next_seq_pop_expected =
+        queue->count == 0 ? queue->next_seq_push
+                          : queue->seq_ring_buffer[queue->head];
   }
+  queue->fifo_guard_enabled = enable;
   pthread_mutex_unlock(&queue->mutex);
 }
 

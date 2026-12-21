@@ -7,9 +7,9 @@
 // Logger lock to ensure thread safety
 static pthread_mutex_t logger_lock = PTHREAD_MUTEX_INITIALIZER;
 
-void logger_lock_acquire() { pthread_mutex_lock(&logger_lock); }
+void logger_lock_acquire(void) { pthread_mutex_lock(&logger_lock); }
 
-void logger_lock_release() { pthread_mutex_unlock(&logger_lock); }
+void logger_lock_release(void) { pthread_mutex_unlock(&logger_lock); }
 
 // ---- Timestamp formatting helpers ----
 
@@ -35,10 +35,10 @@ static void get_timestamp_milliseconds(char *buf, size_t buflen) {
 #else
   localtime_r(&t, &tm_struct);
 #endif
-  int ms = ts.tv_nsec / 1000000;
+  long ms = ts.tv_nsec / 1000000;
   strftime(buf, buflen, "%Y-%m-%d %Hh%Mm%Ss", &tm_struct);
   size_t len = strlen(buf);
-  snprintf(buf + len, buflen - len, ".%03d", ms);
+  snprintf(buf + len, buflen - len, ".%03ld", ms);
 }
 
 static void get_timestamp_microseconds(char *buf, size_t buflen) {
@@ -51,10 +51,10 @@ static void get_timestamp_microseconds(char *buf, size_t buflen) {
 #else
   localtime_r(&t, &tm_struct);
 #endif
-  int micros = ts.tv_nsec / 1000;
+  long micros = ts.tv_nsec / 1000;
   strftime(buf, buflen, "%Y-%m-%d %Hh%Mm%Ss", &tm_struct);
   size_t len = strlen(buf);
-  snprintf(buf + len, buflen - len, ".%06d", micros);
+  snprintf(buf + len, buflen - len, ".%06ld", micros);
 }
 
 static void get_timestamp_nanoseconds(char *buf, size_t buflen) {
@@ -67,10 +67,10 @@ static void get_timestamp_nanoseconds(char *buf, size_t buflen) {
 #else
   localtime_r(&t, &tm_struct);
 #endif
-  int nanos = ts.tv_nsec;
+  long nanos = ts.tv_nsec;
   strftime(buf, buflen, "%Y-%m-%d %Hh%Mm%Ss", &tm_struct);
   size_t len = strlen(buf);
-  snprintf(buf + len, buflen - len, ".%09d", nanos);
+  snprintf(buf + len, buflen - len, ".%09ld", nanos);
 }
 
 // ---- DatePrintf/DatePrintf* ----
